@@ -1,0 +1,780 @@
+---
+title: "Affect without Party Main Text Replication Code"
+format: html
+---
+
+```{r load packages}
+library(ggplot2)
+library(haven)
+library(tidyverse)
+library(patchwork)
+library(fixest)
+library(ggraph)
+library(igraph)
+library(ggfittext)
+library(patchwork)
+library(ggpubr)
+library(scales)
+library(jsonlite)
+library(readxl)
+library(arrow)
+library(tidyr)
+library(cowplot)
+library(dplyr) 
+library(broom)
+library(kableExtra)
+library(ggh4x)
+library(marginaleffects)
+library(RColorBrewer)
+library(future.apply)
+library(ggrepel)
+```
+
+# Lexeme Dictionary Summary
+```{r load in dictionary}
+# 487 lexemes
+labels <- read_excel("input/wd1.xlsx")
+lapply(labels[c("affix", "category", "affect")], table)
+```
+# Figure One 
+```{r}
+plot_cats <- function(cats = c("Race", "Country", "Partisan Aligned", "Religion"),
+                      var = "thread_count", by = "analog", ncol = 4, free_y = FALSE,
+                      show_n = TRUE, label_n = 3,
+                      base_size = 18, label_size = base_size * 0.8,
+                      file = "output/analog_dist.png", width = 14, height = 3) {
+  d <- labels |>
+    filter(category %in% cats, !is.na(.data[[by]])) |>
+    group_by(category, grp = .data[[by]]) |>
+    summarise(val = sum(.data[[var]], na.rm = TRUE), .groups = "drop_last") |>
+    mutate(rank = row_number(desc(val)), n = n()) |>
+    ungroup() |>
+    mutate(panel = if (show_n) paste0(category, " (n = ", n, ")") else category,
+           panel = factor(panel, levels = unique(panel[order(match(category, cats))])))
+
+  top <- d |>
+    filter(rank <= label_n) |>
+    mutate(nudge = pmax(2, 0.15 * n))
+
+  p <- ggplot(d, aes(rank, val)) +
+    geom_col(width = 0.85, fill = "white", colour = "black", linewidth = 0.3) +
+    geom_text_repel(
+      data = top, aes(label = grp),
+      nudge_x = top$nudge, direction = "y", hjust = 0,
+      size = label_size / .pt,
+      min.segment.length = 0, segment.size = 0.3,
+      arrow = arrow(length = unit(0.01, "npc"), type = "closed"),
+      box.padding = 0.3, seed = 1
+    ) +
+    facet_wrap(~ panel, ncol = ncol, scales = if (free_y) "free" else "free_x") +
+    scale_x_continuous(expand = expansion(add = 0.5)) +
+    scale_y_continuous(labels = scales::comma, expand = expansion(mult = c(0, 0.05))) +
+    labs(x = NULL, y = "Thread Counts") +
+    coord_cartesian(clip = "off") +
+    theme_classic(base_size = base_size) +
+    theme(
+      axis.line          = element_blank(),
+      axis.text.x        = element_blank(),
+      axis.ticks.x       = element_blank(),
+      panel.grid.major.y = element_line(colour = "grey85", linewidth = 0.3),
+      panel.border       = element_rect(fill = NA, colour = "black", linewidth = 0.4),
+      strip.background   = element_blank(),
+      strip.text         = element_text(face = "bold", hjust = 0, size = rel(1)),
+      panel.spacing.x    = unit(1, "lines")
+    )
+
+  ggsave(file, p, width = width, height = height, dpi = 300, bg = "white")
+  invisible(p)
+}
+
+plot_cats()
+```
+
+
+# Figure Two: Circle Packing 
+```{r load in nodes, edges files}
+nodes <- read_csv("input/r_nodes.csv", show_col_types = FALSE)
+edges <- read_csv("input/r_edges.csv", show_col_types = FALSE)
+
+# cleans up naming conventions for ggraph  
+nodes <- nodes |>
+  left_join(edges |> filter(from != "root") |> rename(category = from),
+            by = c("id" = "to")) |>
+  mutate(category = if_else(type == "category", id, category))
+```
+
+```{r circle packing plot}
+set.seed(50)
+# the seed determines the placement of the nodes, it was set to 50 based on the best readability. changing the seed does not change the results in any way. 
+
+n_words <- 50
+ts <- 1/1.2
+id <- names(nodes)[1]
+
+w <- nodes[nodes$type == "word", ]
+top_ids   <- head(w[[id]][order(-w$size)], n_words)
+kept_cats <- edges[[1]][edges[[2]] %in% top_ids]
+keep      <- c("root", unique(kept_cats), top_ids)
+nodes_f <- nodes[nodes[[id]] %in% keep, ]
+edges_f <- edges[edges[[1]] %in% keep & edges[[2]] %in% keep, ]
+g <- graph_from_data_frame(edges_f, vertices = nodes_f)
+layout_data <- create_layout(g, layout = "circlepack", weight = size)
+ref_node <- layout_data %>% filter(type == "word") %>% slice(1)
+scale_factor <- ref_node$r / sqrt(ref_node$size)
+
+p_main <- ggraph(layout_data) +
+  geom_node_circle(aes(fill = category, filter = type == "word"), linewidth = 0.15) +
+  geom_node_label(aes(label = ifelse(type == "word", name, ""),
+                      filter = type == "word",
+                      size = ifelse(size >= 100000, 5, 3) * ts),
+                  fill = alpha("white", 0.4), label.size = 0,
+                  label.padding = unit(0.08, "lines"), label.r = unit(0.05, "lines")) +
+  scale_size_identity() +
+  scale_fill_brewer(palette = "Set3", labels = str_to_title,
+                    guide = guide_legend(nrow = 1)) +
+  scale_colour_brewer(palette = "Set3", guide = "none") +
+  coord_fixed(clip = "off") +
+  theme_void() +
+  theme(legend.position = "bottom",
+        legend.direction = "horizontal",
+        legend.justification = "center",
+        legend.title = element_blank(),
+        legend.text = element_text(size = 12),
+        legend.key.size = unit(0.5, "lines"),
+        legend.margin = margin(0, 0, 1, 0),
+        legend.box.spacing = unit(0, "pt"),
+        plot.margin = margin(0, 0, 0, 0))
+
+# size legend, places the reference size circles on the same scale as the pack
+legend_nodes <- data.frame(
+  size = c(80000, 300000, 800000),
+  r = sqrt(c(80000, 300000, 800000)) * scale_factor
+) %>%
+  mutate(y = cumsum(r + dplyr::lag(r, default = 0) + 0.15 * min(r)))
+
+p_legend <- ggplot(legend_nodes) +
+  ggforce::geom_circle(aes(x0 = 0, y0 = y, r = r), colour = "grey40") +
+  geom_text(aes(x = 0, y = y, label = scales::label_number(big.mark = "")(size)), size = 2) +
+  labs(title = "Count") +
+  coord_fixed(ylim = c(0, max(legend_nodes$y) + 0.9 * max(legend_nodes$r)),
+              expand = FALSE, clip = "off") +
+  theme_void() +
+  theme(plot.title = element_text(hjust = 0.5,
+                                  colour = "grey40",
+                                  face = "bold",
+                                  size = 9,
+                                  margin = margin(b = 1)))
+
+legends_stacked <- plot_spacer() / p_legend / plot_spacer() +
+  plot_layout(heights = c(0.8, 1, 1))
+final_plot <- p_main + legends_stacked +
+  plot_layout(widths = c(8, 1), guides = "keep") +
+  plot_annotation(theme = theme(plot.margin = margin(0, 0, 0, 0)))
+
+ggsave("output/circlepack.png", final_plot, width = 9, height = 5, dpi = 300)
+```
+
+# Table One: Thread Appearances, by Category
+```{r}
+ct <- read_parquet("input/category_timestamps.parquet", col_select = c(category, n))
+```
+
+```{r}
+ct <- ct[order(-ct$n), ]
+
+kbl(ct, format = "latex", booktabs = TRUE, format.args = list(big.mark = ","),
+    col.names = c("Category", "Thread appearances"),
+    caption = "Thread appearances by lexicon category", label = "category_counts") |>
+  writeLines("output/category_counts.tex")
+```
+
+# Figure Three: Partisan-Aligned Time Series
+
+```{r load in timestamp data}
+lex  <- read_parquet("input/ur_word_thread_timestamps_us.parquet")
+```
+
+
+```{r}
+# Note the warning about values beyond outside the range are the three weeks in April 2025 that 4Chan was temporarily down 
+cat_colors <- c("Liberal/Conservative" = "#A0A0A0",
+                "Left/Right"           = "#C0C0C0",
+                "Democrat/Republican"  = "#00A087FF")
+
+dict_party <- labels %>%
+  filter(info %in% names(cat_colors)) %>%
+  distinct(rep, category = info)
+
+lex_weekly <- function(lex, dict_party) {
+  lex %>%
+    inner_join(dict_party, by = c("word" = "rep")) %>%
+    mutate(ts = if (is.character(timestamps)) strsplit(timestamps, ",") else timestamps) %>%
+    select(word, category, ts) %>%
+    unnest_longer(ts) %>%
+    mutate(week = floor_date(as_date(as_datetime(as.numeric(ts), tz = "UTC")), "week")) %>%
+    count(week, category, name = "total") %>%
+    complete(week = seq(min(week), max(week), by = "week"), category, fill = list(total = 0)) %>%
+    mutate(category = factor(category, levels = names(cat_colors)))
+}
+
+make_ts <- function(df_long, output_path, width = 8, height = 3.5, base_size = 14) {
+  p <- ggplot(df_long, aes(x = week, y = total, color = category)) +
+    geom_line(linewidth = 0.4) +
+    scale_color_manual(values = cat_colors) +
+    scale_x_date(
+      limits = as.Date(c(NA, "2025-12-31")),
+      breaks = seq(as.Date("2015-01-01"), as.Date("2025-01-01"), by = "1 year"),
+      date_labels = "%Y",
+      expand = expansion(mult = 0.01)
+    ) +
+    labs(title = NULL, x = NULL, y = "Thread Counts", color = "Category") +
+    theme_classic(base_size = base_size) +
+    theme(
+      legend.title = element_blank(),
+      legend.text            = element_text(size = rel(0.9)),
+      legend.position        = c(0.55, 1),
+      legend.justification   = c("left", "top"),
+      legend.background      = element_rect(fill = "white", color = "black", linewidth = 0.2),
+      legend.margin          = margin(4, 6, 4, 6),
+      legend.key.height      = unit(0.95, "lines"),
+      legend.key.size        = unit(2.2, "lines"),
+      legend.spacing.y       = unit(0.1, "cm"),
+      axis.text  = element_text(color = "gray70"),
+      axis.title = element_text(color = "gray50"),
+      axis.line  = element_line(color = "gray80"),
+      axis.ticks = element_line(color = "gray80")
+    )
+  ggsave(output_path, plot = p, width = width, height = height, dpi = 300, units = "in")
+}
+
+make_ts(lex_weekly(lex, dict_party), "output/party_ideo_ts.png")
+```
+
+# Figure Four: Partisan-Aligned Time Series, Split by Left/Right 
+
+```{r}
+left_labels  <- c("Democrat", "Liberal", "Left")
+right_labels <- c("Republican", "Conservative", "Right")
+side_levels  <- c("Democrat, Liberal, Left", "Republican, Conservative, Right")
+
+dict_split <- labels %>%
+  filter(info %in% names(cat_colors), analog %in% c(left_labels, right_labels)) %>%
+  mutate(side = if_else(analog %in% left_labels, side_levels[1], side_levels[2])) %>%
+  distinct(rep, info, side)
+
+lex_weekly_split <- function(lex, dict_split) {
+  lex %>%
+    inner_join(dict_split, by = c("word" = "rep")) %>%
+    mutate(ts = if (is.character(timestamps)) strsplit(timestamps, ",") else timestamps) %>%
+    select(word, info, side, ts) %>%
+    unnest_longer(ts) %>%
+    mutate(week = floor_date(as_date(as_datetime(as.numeric(ts), tz = "UTC")), "week")) %>%
+    count(week, info, side, name = "total") %>%
+    complete(week = seq(min(week), max(week), by = "week"), nesting(info, side),
+             fill = list(total = 0)) %>%
+    mutate(info = factor(info, levels = names(cat_colors)),
+           side = factor(side, levels = side_levels))
+}
+
+make_ts_split <- function(df_long, output_path, width = 8, height = 4) {
+  p <- ggplot(df_long, aes(x = week, y = total, color = info)) +
+    geom_line(linewidth = 0.2) +
+    facet_wrap(~ side) +
+    scale_color_manual(values = cat_colors) +
+    scale_x_date(
+      limits      = as.Date(c(NA, "2025-12-31")),
+      breaks      = seq(as.Date("2016-01-01"), as.Date("2024-01-01"), by = "2 years"),
+      date_labels = "%Y",
+      expand      = expansion(mult = c(0.01, 0.01))) +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+    labs(title = NULL, x = NULL, y = "Thread Count", color = NULL) +
+    guides(color = guide_legend(override.aes = list(linewidth = 2.5), nrow = 1)) +
+    cowplot::theme_cowplot(font_size = 12) +
+    cowplot::background_grid(major = "y", minor = "none",
+                             color.major = "grey92", size.major = 0.3) +
+    cowplot::panel_border(color = "grey80", size = 0.4) +
+    theme(
+      plot.background      = element_rect(fill = "white", color = NA),
+      panel.background     = element_rect(fill = "white", color = NA),
+      strip.background     = element_rect(fill = "grey95", color = NA),
+      strip.text           = element_text(face = "bold", size = 11, color = "gray30", margin = margin(6, 0, 6, 0)),
+      axis.text            = element_text(color = "gray70"),
+      axis.text.x          = element_text(color = "gray70", hjust = 0),
+      axis.title           = element_text(color = "gray50"),
+      axis.line            = element_line(color = "gray80", linewidth = 0.2),
+      axis.ticks           = element_line(color = "gray80", linewidth = 0.2),
+      legend.position      = "bottom",
+      legend.justification = "center",
+      legend.box.margin    = margin(t = 4),
+      legend.key.size      = unit(2.2, "lines"),
+      legend.key.height    = unit(0.95, "lines"),
+      legend.text          = element_text(size = 11),
+      panel.spacing.x      = unit(1.2, "lines"),
+      plot.title           = element_text(face = "bold", size = 13, margin = margin(b = 8)),
+      plot.margin          = margin(10, 14, 8, 10)
+    )
+  ggsave(output_path, plot = p, width = width, height = height,
+         dpi = 300, units = "in", bg = "white")
+}
+
+make_ts_split(lex_weekly_split(lex, dict_split), "output/party_ideo_split.png")
+```
+
+
+# Figure Five: Event Study Plot 
+```{r load in data}
+ev <- as.data.frame(read_parquet("input/event_study_data.parquet"))
+ev$partisan_label <- factor(ev$is_partisan, levels = c(FALSE, TRUE), labels = c("Non-partisan", "Partisan"))
+ev$rate_ratio <- exp(ev$log_dev_smooth)
+```
+
+```{r}
+# shared y-range across all panels (0.5x floor, global max ceiling)
+y_anchor <- expand.grid(cycle_year = unique(ev$cycle_year), rate_ratio = c(0.5, max(ev$rate_ratio, na.rm = TRUE)),
+                        days_to_election = 0)
+
+# Jan 6 2020 annotation
+pick_points <- function(cycle, days, type = c("max", "min", "at")) {
+  type <- match.arg(type)
+  d <- ev[ev$cycle_year == cycle & !is.na(ev$rate_ratio), ]
+  out <- do.call(rbind, lapply(split(d, d$partisan_label), function(g) {
+    if (type == "at") return(g[which.min(abs(g$days_to_election - days[1])), ])
+    g <- g[g$days_to_election >= days[1] & g$days_to_election <= days[2], ]
+    g[if (type == "max") which.max(g$rate_ratio) else which.min(g$rate_ratio), ]
+  }))
+  data.frame(cycle_year = cycle, x = out$days_to_election, y = out$rate_ratio)
+}
+
+shocks <- list(list(cycle = 2020, days = 64, type = "at", label = "Jan 6", dx = -20, ymult = 1.8)) 
+
+annot_pts <- do.call(rbind, lapply(shocks, function(s) {
+  p <- pick_points(s$cycle, s$days, s$type)
+  transform(p, label = s$label, lab_x = mean(x) + s$dx, lab_y = exp(mean(log(y))) * s$ymult,
+            hjust = if (s$dx < 0) 1.05 else -0.05)
+}))
+
+# Full Plot 
+p <- ggplot(ev, aes(days_to_election, rate_ratio, color = partisan_label, group = partisan_label)) +
+  annotate("rect", xmin = -31, xmax = 31, ymin = -Inf, ymax = Inf, fill = "#00A087FF", alpha = 0.1) +
+  geom_hline(data = data.frame(y = 1), aes(yintercept = y, linetype = "Off-cycle baseline (1×)"), color = "gray60", alpha = 0.5) +
+  geom_vline(xintercept = 0, color = "gray60", alpha = 0.6) +
+  geom_line(linewidth = 0.8) +
+  geom_blank(data = y_anchor, aes(days_to_election, rate_ratio), inherit.aes = FALSE) +
+  geom_segment(data = annot_pts, aes(x = lab_x, y = lab_y, xend = x, yend = y), inherit.aes = FALSE,
+               color = "gray50", linewidth = 0.3, arrow = arrow(length = unit(0.12, "cm"))) +
+  geom_text(data = unique(annot_pts[c("cycle_year", "label", "lab_x", "lab_y", "hjust")]),
+            aes(lab_x, lab_y, label = label, hjust = hjust), inherit.aes = FALSE, vjust = 0.5, size = 3.2, color = "gray40") +
+  facet_wrap(~ cycle_year, ncol = 2, scales = "free_y", axes = "all_x",
+             labeller = as_labeller(function(x) paste(x, "U.S. Election"))) +
+  scale_y_continuous(trans = "log2", breaks = 2^(-2:3), labels = paste0(2^(-2:3), "×"), expand = expansion(mult = c(0.02, 0.05))) +
+  scale_x_continuous(breaks = seq(-90, 90, 30), labels = c("Aug", "Sep", "Oct", "Election", "Dec", "Jan", "Feb"),
+                     expand = expansion(mult = 0.01)) +
+  scale_color_manual(values = c("Non-partisan" = "#A0A0A0", "Partisan" = "#00A087FF")) +
+  scale_linetype_manual(values = "dashed", name = NULL) +
+  labs(x = "Months before and after election", y = "Usage relative to group's own off-cycle rate (log scale)",
+       color = NULL, title = NULL) +
+  guides(color    = guide_legend(order = 1, nrow = 1, override.aes = list(linewidth = 2.5)),
+         linetype = guide_legend(order = 2, override.aes = list(linewidth = 0.8, alpha = 1))) +
+  cowplot::theme_cowplot(font_size = 12) +
+  cowplot::background_grid(major = "xy", minor = "none", color.major = "grey92", size.major = 0.3) +
+  cowplot::panel_border(color = "grey80", size = 0.4) +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA), panel.background = element_rect(fill = "white", color = NA),
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold", size = 11, color = "gray30", hjust = 0, margin = margin(2, 0, 4, 0)),
+    axis.text = element_text(color = "gray70"), axis.text.x = element_text(hjust = 0.5, size = 9),
+    axis.title = element_text(color = "gray50"),
+    axis.line = element_line(color = "gray80", linewidth = 0.2), axis.ticks = element_line(color = "gray80", linewidth = 0.2),
+    legend.position = "top", legend.justification = "center", legend.box = "vertical", legend.box.just = "center",
+    legend.spacing.y = unit(0, "lines"), legend.box.margin = margin(t = 4),
+    legend.key.size = unit(2.2, "lines"), legend.key.height = unit(0.95, "lines"), legend.text = element_text(size = 11),
+    panel.spacing.x = unit(2, "lines"), panel.spacing.y = unit(1.8, "lines"), plot.margin = margin(10, 14, 8, 10)
+  )
+
+ggsave("output/event_study.png", plot = p, width = 9, height = 8, dpi = 300, units = "in", bg = "white")
+```
+
+# Table 2: Negative Binomial Regression with Randomization Inference
+```{r load in data}
+at <- as.data.frame(read_parquet("input/weekly_table_for_r.parquet"))
+
+phase_levels <- c("off_cycle", "pre_extended", "pre_2wk", "election_week", "post_2wk", "post_extended")
+at$phase       <- factor(at$phase, levels = phase_levels)
+at$is_partisan <- as.logical(at$is_partisan)
+
+# Rename labels to look nicer, add rules for output table formatting
+phases   <- phase_levels[-1]
+p_labels <- c("Pre-election (extended)", "Pre-election (immediate)", "Election week",
+              "Post-election (immediate)", "Post-election (extended)")
+stopifnot(length(phases) == length(p_labels))
+
+star <- function(p) ifelse(is.na(p), "", c("^{***}", "^{**}", "^{*}", "")[findInterval(p, c(.001, .01, .05)) + 1])
+fmt  <- function(x, p = NA_real_) ifelse(is.na(x), "", sprintf("$%.3f%s$", x, star(p)))
+```
+
+```{r fit model}
+fit <- function(dat) fenegbin(count ~ phase + i(phase, is_partisan, ref = "off_cycle") | word,
+                              offset = ~log(total_posts), data = dat)
+m <- fit(at)
+
+int_names  <- paste0("phase::", phases, ":is_partisan")
+main_names <- paste0("phase", phases)
+stopifnot(all(c(int_names, main_names) %in% names(coef(m))))
+obs_int  <- coef(m)[int_names]
+part_est <- coef(m)[main_names] 
+run_int <- function(dat) tryCatch(as.numeric(coef(fit(dat))[int_names]),
+                                  error = function(e) rep(NA_real_, length(phases)))
+word_lab <- unique(at[, c("word", "is_partisan")])
+stopifnot(!anyDuplicated(word_lab$word))
+```
+
+
+```{r randomization inference for significance}
+# Please note that this will take around 30 minutes
+
+set.seed(67) # If running separately, please note that the seed is reset here, it was previously set in the circle packing figure. (I'm not sure how this would matter, but just to point out)
+
+B <- 2000 # Number of permutations 
+perm_mat <- t(replicate(B, {
+  perm <- sample(word_lab$is_partisan)
+  run_int(transform(at, is_partisan = perm[match(word, word_lab$word)]))
+}))
+colnames(perm_mat) <- phases
+
+ri_p <- (1 + colSums(sweep(abs(perm_mat), 2, abs(obs_int), ">="), na.rm = TRUE)) / (1 + colSums(!is.na(perm_mat)))
+
+tab <- data.frame(Phase = p_labels, `Non-partisan` = fmt(coef(m)[main_names]), Partisan = fmt(part_est),
+                  Difference = fmt(obs_int, ri_p), check.names = FALSE, row.names = NULL)
+```
+
+```{r produce output table}
+body_rows <- paste(paste0(do.call(paste, c(tab, sep = " & ")), " \\\\"),
+                   collapse = "\n")
+
+n_obs   <- nobs(m)
+n_valid <- colSums(!is.na(perm_mat))
+perm_txt <- if (length(unique(n_valid)) == 1) {
+  format(n_valid[[1]], big.mark = ",")
+} else {
+  paste0(format(min(n_valid), big.mark = ","), "--",
+         format(max(n_valid), big.mark = ","))
+}
+
+fmt <- paste0(
+"\\begin{table}[H]\n",
+"\\centering\n",
+"\\begin{threeparttable}\n",
+"\\caption{Vocabulary response across election-cycle phases comparing partisan and non-partisan lexemes}\n",
+"\\label{tab:phase-partisan-ri}\n",
+"\\begin{tabular}{l c c c}\n",
+"\\toprule\n",
+" & \\multicolumn{2}{c}{Phase effect} & \\\\\n",
+"\\cmidrule(lr){2-3}\n",
+"Phase & Non-partisan & Partisan & Difference \\\\\n",
+"\\midrule\n",
+"%s\n",
+"\\bottomrule\n",
+"\\end{tabular}\n",
+"\\begin{tablenotes}[flushleft]\n",
+"\\footnotesize\n",
+"\\item \\textit{Notes:} All estimates are from a single negative-binomial regression of weekly word counts ",
+"with word fixed effects and offset $\\log(\\text{total posts})$; $N = %s$ word-weeks. ",
+"Coefficients are on the log scale relative to off-cycle weeks. The Non-partisan column reports ",
+"election-phase main effects; the Difference column reports the phase $\\times$ partisan interaction; ",
+"the Partisan column is their sum. Stars appear on the Difference column only and are based on ",
+"two-sided permutation $p$-values from randomization inference over partisan-label assignments, ",
+"with labels shuffled at the word level and held fixed across weeks (%s valid permutations of %s). ",
+"$^{*}p<.05$; $^{**}p<.01$; $^{***}p<.001$.\n",
+"\\end{tablenotes}\n",
+"\\end{threeparttable}\n",
+"\\end{table}\n"
+)
+
+tex <- sprintf(fmt, body_rows,
+               format(n_obs, big.mark = ","),
+               perm_txt,
+               format(B, big.mark = ","))
+writeLines(tex, "output/tab_phase_partisan_ri.tex")
+```
+
+# Figure Six: Permutation Test 
+```{r load in data}
+null_df <- as.data.frame(read_parquet("input/group_specificity_null.parquet"))
+obs_df  <- as.data.frame(read_parquet("input/group_specificity_observed.parquet"))
+```
+
+```{r}
+obs_df$p_label <- ifelse(obs_df$p_value < 1/10000,
+                         "p < 0.0001",
+                         sprintf("p = %.4f", obs_df$p_value))
+obs_df$facet_label <- paste(stringr::str_to_sentence(obs_df$group), "words")
+null_df <- merge(null_df,
+                 obs_df[, c("group", "facet_label", "observed")],
+                 by = "group", all.x = TRUE)
+obs_df$annot_label <- sprintf("Election median\n(%s)", obs_df$p_label)
+
+fig6 <- ggplot(null_df, aes(x = median_log_ratio)) +
+  geom_histogram(bins = 60, fill = "gray80", color = "white", linewidth = 0.2) +
+  geom_vline(aes(xintercept = observed),
+             color = "#00A087FF", linewidth = 0.9, linetype = "dotted") +
+  geom_label(data = obs_df,
+             aes(x = Inf, y = Inf, label = annot_label),
+             hjust = 1.05, vjust = 1.3, size = 3, lineheight = 0.95,
+             color = "#00A087FF", fill = "white",
+             label.size = 0.3, label.padding = unit(0.25, "lines"),
+             inherit.aes = FALSE) +
+  facet_wrap(~ facet_label, scales = "free_x", ncol = 2) +
+  labs(x = "Median (log-ratio)",
+       y = "Number of permutations",
+       title = NULL, subtitle = NULL) +
+  theme_minimal(base_size = 16) +
+  theme(strip.text      = element_text(face = "bold"),
+        plot.margin     = margin(8, 10, 8, 8),
+        panel.spacing.x = unit(3, "lines"))   
+ggsave("output/group_specificity_null.png", fig6, width = 8, height = 4, dpi = 300)
+```
+
+## More details on permutation results 
+```{r}
+# Reported in the text, not its own figure, it is the same result as the figure above. 
+stats <- null_df %>%
+  group_by(group) %>%
+  summarise(
+    observed = first(observed),
+    B        = n(),
+    n_ge     = sum(median_log_ratio >= observed),
+    share_ge = n_ge / B,
+    ratio    = exp(observed)
+  ) %>%
+  left_join(obs_df[, c("group", "p_value")], by = "group") %>%
+  mutate(p_plus1 = (1 + n_ge) / (1 + B))
+as.data.frame(stats)
+```
+
+# Figure Seven: Distribution of Affect 
+## Time Series
+```{r}
+dict_affect <- labels %>%
+  filter(!is.na(affect)) %>%
+  distinct(rep, affect)
+
+lex_weekly_affect <- function(lex, dict_affect, unit = "week") {
+  lex %>%
+    inner_join(dict_affect, by = c("word" = "rep")) %>%
+    mutate(ts = if (is.character(timestamps)) strsplit(timestamps, ",") else timestamps) %>%
+    select(word, affect, ts) %>%
+    unnest_longer(ts) %>%
+    mutate(date = floor_date(as_date(as_datetime(as.numeric(ts), tz = "UTC")), unit)) %>%
+    count(date, affect, name = "count") %>%
+    complete(date = seq(min(date), max(date), by = unit), affect, fill = list(count = 0))
+}
+
+plot_affect_timeseries <- function(df, counts_path = "input/daily_counts.csv", out = "output/affect_nobase.png", unit = "week", baseline = c("rescale", "same")) {
+
+  baseline <- match.arg(baseline)
+  # baseline: daily posts summed into the same bins as the affect counts
+  dc <- read_csv(counts_path, show_col_types = FALSE) %>%
+    mutate(date = floor_date(as.Date(day), unit)) %>%
+    group_by(date) %>%
+    summarise(total_posts = sum(total_posts, na.rm = TRUE), .groups = "drop") %>%
+    filter(date >= min(df$date), date <= max(df$date))
+
+  # scaling factor for the baseline series
+  k <- if (baseline == "rescale") {
+    max(df$count, na.rm = TRUE) / max(dc$total_posts, na.rm = TRUE)
+  } else 1
+  dc <- dc %>% mutate(scaled = total_posts * k)
+  lvl <- sort(unique(df$affect))
+  pal <- setNames(brewer.pal(max(3, length(lvl)), "Set2")[seq_along(lvl)], lvl)
+  y_scale <- if (baseline == "rescale") {
+    scale_y_continuous(sec.axis = sec_axis(~ . / k, name = paste0("Posts per ", str_to_title(unit))))
+  } else {
+    scale_y_continuous()
+  }
+
+  # main plot
+  p_ts <- ggplot() +
+   geom_line(data = dc, aes(date, scaled), color = "gray80", linewidth = 0.3) +
+    geom_line(data = df, aes(date, count, color = affect), linewidth = 0.4) +
+    scale_color_manual(values = pal, breaks = lvl) +
+    scale_x_date(
+      limits      = as.Date(c(NA, "2025-12-31")),
+      breaks      = seq(as.Date("2015-01-01"), as.Date("2025-01-01"), by = "1 year"),
+      date_labels = "%Y",
+      expand      = expansion(mult = 0.01)
+    ) +
+    y_scale +
+    labs(x = NULL, y = "Thread Count", color = "Affect Type") +
+    theme_classic(base_size = 14) +
+    theme(
+      legend.position      = c(0.05, 0.98),
+      legend.justification = c("left", "top"),
+      legend.background    = element_rect(fill = "white", color = "gray70", linewidth = 0.2),
+      legend.margin        = margin(4, 6, 4, 6),
+      legend.key.height    = unit(0.95, "lines"),
+      legend.key.size      = unit(2.2, "lines"),
+      legend.spacing.y     = unit(0.1, "cm"),
+      axis.text  = element_text(color = "gray70"),
+      axis.title = element_text(color = "gray50"),
+      axis.line  = element_line(color = "gray80"),
+      axis.ticks = element_line(color = "gray80")
+    )
+  ggsave(out, p_ts, width = 9, height = 4, dpi = 300, bg = "white")
+}
+
+plot_affect_timeseries(lex_weekly_affect(lex, dict_affect))
+```
+
+## Bar Plot 
+```{r}
+plot_affect_bar <- function(lex, dict_affect, out = "output/affect_bar.png", width  = 4, height = 5, dpi = 300) {
+  bar_df <- lex %>%
+    inner_join(dict_affect, by = c("word" = "rep")) %>%
+    group_by(affect) %>%
+    summarise(total = sum(count, na.rm = TRUE), .groups = "drop") %>%
+    mutate(affect = fct_reorder(affect, total, .desc = TRUE))
+
+  lvl <- sort(setdiff(unique(as.character(bar_df$affect)), "No Affect"))
+  pal <- setNames(brewer.pal(max(3, length(lvl)), "Set2")[seq_along(lvl)], lvl)
+
+  p_bar <- ggplot(bar_df, aes(x = affect, y = total, fill = affect)) +
+    geom_col() +
+    scale_fill_manual(values = c(pal, "No Affect" = "gray40"), guide = "none") +
+    scale_y_continuous(
+      expand = expansion(mult = c(0, 0.05)),
+      breaks = scales::breaks_pretty(n = 5),
+      labels = scales::label_number(scale_cut = scales::cut_short_scale())
+    ) +
+    labs(x = NULL, y = "Thread Count") +
+    cowplot::theme_cowplot(font_size = 14) +
+    cowplot::background_grid(major = "y", minor = "none",
+                             color.major = "grey92", size.major = 0.3) +
+    cowplot::panel_border(color = "grey80", size = 0.4) +
+    theme(
+      plot.background  = element_rect(fill = "white", color = NA),
+      panel.background = element_rect(fill = "white", color = NA),
+      axis.text.x      = element_text(color = "gray70", hjust = 0.5),
+      axis.text.y      = element_text(color = "gray70", size = 16),
+      axis.title       = element_text(color = "gray50"),
+      axis.line        = element_line(color = "gray80", linewidth = 0.2),
+      axis.ticks       = element_line(color = "gray80", linewidth = 0.2),
+      plot.margin      = margin(4, 6, 4, 4)
+    )
+  ggsave(out, p_bar, width = width, height = height, dpi = dpi, bg = "white")
+  invisible(p_bar)
+}
+
+plot_affect_bar(lex, dict_affect)
+```
+
+# Figure Eight: Affect applied to groups 
+```{r load in groups to show}
+og <- bind_rows(
+  make_podf("input/show_these.json"),
+  make_podf("input/show_part_id_cand.json")
+)
+```
+
+```{r}
+make_podf <- function(path) {
+  fromJSON(path, simplifyVector = FALSE) |>
+    tibble::enframe(name = "cat", value = "analog") |>
+    unnest(analog) |>
+    mutate(analog = unlist(analog)) |>
+    merge(labels[, c("analog", "affect", "thread_count")], by = "analog") |>
+    mutate(
+      affect = factor(affect, levels = c("Positive","Ambiguous","No Affect","Negative"))
+    ) |>
+    group_by(analog) |>
+    mutate(total = sum(thread_count)) |>
+    group_by(cat) |>
+    mutate(group_total = sum(thread_count),
+           group_prop  = thread_count / group_total) |>
+    ungroup() |>
+    mutate(analog = reorder(analog, total))
+}
+
+make_plot <- function(df) {
+  row1_cats <- c("Partisan Aligned")
+  panel <- function(d) {
+    widths <- d |>
+      distinct(cat, analog) |>
+      count(cat) |>
+      arrange(cat) |>
+      pull(n)
+    ggplot(d, aes(x = analog, y = group_prop, fill = affect)) +
+      geom_col() +
+      facet_wrap(~ cat, nrow = 1, scales = "free", strip.position = "top") +
+      force_panelsizes(cols = widths) +
+      scale_y_continuous(labels = function(y) scales::percent(y, accuracy = 1)) +
+      scale_x_discrete(labels = function(x) {
+  x <- ifelse(x == "United States", "U.S.", x)
+  ifelse(x %in% starred, paste0(x, "*"), x)
+}) +
+      scale_fill_brewer(palette = "Set3", drop = FALSE) +
+      labs(x = NULL, y = "Relative share of threads", fill = "Affect Type") +
+      theme_bw(base_size = 16) +
+      theme(strip.text   = element_text(face = "bold", hjust = 0, size = rel(1.6)),
+            axis.text.x  = element_text(angle = 0, hjust = 0.5, size = rel(1.6)),
+            axis.text.y  = element_text(size = rel(1.6)),
+            axis.title   = element_text(size = rel(1)),
+            legend.text  = element_text(size = rel(1.6)),
+            legend.title = element_text(size = rel(1.6)),
+            panel.spacing.x = unit(0.6, "lines"))
+  }
+
+  p1 <- panel(filter(df, cat %in% row1_cats)) + guides(fill = "none")
+  p2 <- panel(filter(df, !cat %in% row1_cats))
+
+  (p1 / p2) &
+    plot_annotation(caption = "* Terms denote supporters for candidate, not individual person", theme = theme(plot.caption = element_text(hjust = 0.5, size = rel(1.6)))
+    ) &
+    theme(legend.position = "bottom",
+          legend.title.position = "top", 
+          legend.title = element_text(hjust = 0.5, size = rel(1.6)))
+}
+
+starred <- c("Clinton", "Sanders", "Trump")
+ggsave("output/grouped_affect.png", make_plot(og), width = 18, height = 12, dpi = 300)
+```
+
+# Figure Nine: Affix Cross Tabulation 
+
+```{r}
+uh <-  labels
+sort(table(uh$affix), decreasing = TRUE)
+top_affixes <- c("cuck", "bro", "fag", "nigger", "oid", "tard")
+
+uh %>%
+  filter(affix %in% top_affixes) %>%
+  count(category, affix) %>%
+  ggplot(aes(x = affix, y = category, fill = n)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = n), size = 12 / .pt) +   
+  scale_fill_gradient(low = "white", high = "steelblue") +
+  scale_x_discrete(position = "top") +
+  guides(fill = "none") +
+  theme_light(base_size = 12) +                
+  theme(
+    axis.text.x = element_text(angle = 0, hjust = 0.5, vjust = 0),
+    axis.title.x = element_text(margin = margin(b = 8))
+  ) +
+  labs(x = "Affix", y = "Category", fill = "count")
+
+ggsave("output/crosstab.png", width = 8, height = 4, dpi = 300)
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,25 @@
+\begin{table}[H]
+\centering
+\begin{threeparttable}
+\caption{Vocabulary response across election-cycle phases comparing partisan and non-partisan lexemes}
+\label{tab:phase-partisan-ri}
+\begin{tabular}{l c c c}
+\toprule
+ & \multicolumn{2}{c}{Phase effect} & \\
+\cmidrule(lr){2-3}
+Phase & Non-partisan & Partisan & Difference \\
+\midrule
+Pre-election (extended) & $-0.138$ & $-0.138$ & $0.243^{***}$ \\
+Pre-election (immediate) & $-0.164$ & $-0.164$ & $0.386^{***}$ \\
+Election week & $-0.319$ & $-0.319$ & $0.774^{***}$ \\
+Post-election (immediate) & $-0.149$ & $-0.149$ & $0.293^{***}$ \\
+Post-election (extended) & $-0.086$ & $-0.086$ & $0.103^{***}$ \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}[flushleft]
+\footnotesize
+\item \textit{Notes:} All estimates are from a single negative-binomial regression of weekly word counts with word fixed effects and offset $\log(\text{total posts})$; $N = 223,456$ word-weeks. Coefficients are on the log scale relative to off-cycle weeks. The Non-partisan column reports election-phase main effects; the Difference column reports the phase $\times$ partisan interaction; the Partisan column is their sum. Stars appear on the Difference column only and are based on two-sided permutation $p$-values from randomization inference over partisan-label assignments, with labels shuffled at the word level and held fixed across weeks (2,000 valid permutations of 2,000). $^{*}p<.05$; $^{**}p<.01$; $^{***}p<.001$.
+\end{tablenotes}
+\end{threeparttable}
+\end{table}
+

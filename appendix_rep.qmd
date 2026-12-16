@@ -1,0 +1,590 @@
+---
+title: "Affect without Party Appendix Replication Code"
+format: html
+---
+
+```{r load packages}
+library(ggplot2)
+library(haven)
+library(tidyverse)
+library(patchwork)
+library(fixest)
+library(ggraph)
+library(igraph)
+library(ggfittext)
+library(patchwork)
+library(ggpubr)
+library(scales)
+library(jsonlite)
+library(readxl)
+library(arrow)
+library(tidyr)
+library(cowplot)
+library(dplyr) 
+library(broom)
+library(kableExtra)
+library(ggh4x)
+library(marginaleffects)
+library(RColorBrewer)
+library(future.apply)
+library(ggrepel)
+```
+
+```{r}
+labels <- read_excel("input/wd1.xlsx")
+```
+
+# Figure: Referent Distribution
+```{r}
+plot_top <- function(n = 10, cats = NULL, var = "thread_count", by = "analog",
+                     show_cat = TRUE, show_val = TRUE,
+                     notes = c(Europe = "Refers strictly to lexemes designating Europe as a continent, not an aggregation of European countries, which are each coded separately."),
+                     base_size = 18, label_size = base_size * 0.75, wrap = 75,
+                     file = "appendix/top_analogs.png", width = 8, height = 6) {
+  d <- labels |>
+    filter(!is.na(.data[[by]]),
+           is.null(cats) | category %in% cats) |>
+    group_by(grp = .data[[by]]) |>
+    summarise(val = sum(.data[[var]], na.rm = TRUE),
+              cat = paste(sort(unique(category)), collapse = "/"),
+              .groups = "drop") |>
+    slice_max(val, n = n, with_ties = FALSE)
+  # footnote markers: only for noted analogs that actually appear in the plot
+  notes <- notes[names(notes) %in% d$grp]
+  syms  <- setNames(c("*", "\u2020", "\u2021", "\u00a7")[seq_along(notes)], names(notes))
+  caption <- if (length(notes))
+    paste(strwrap(paste0(syms, " ", notes), width = wrap), collapse = "\n")
+  d <- d |>
+    mutate(mark = coalesce(syms[grp], ""),
+           lab  = paste0(grp, mark, if (show_cat) paste0(" (", cat, ")")),
+           lab  = reorder(lab, val))
+  p <- ggplot(d, aes(val, lab)) +
+    geom_col(width = 0.75, fill = "white", colour = "black", linewidth = 0.3) +
+    { if (show_val) geom_text(aes(label = scales::comma(val)),
+                              hjust = -0.15, size = label_size / .pt) } +
+    scale_x_continuous(labels = scales::comma,
+                       expand = expansion(mult = c(0, if (show_val) 0.2 else 0.05))) +
+    labs(x = "Thread Counts", y = NULL, caption = caption) +
+    theme_classic(base_size = base_size) +
+    theme(
+      axis.line             = element_blank(),
+      axis.ticks.y          = element_blank(),
+      panel.grid.major.x    = element_line(colour = "grey85", linewidth = 0.3),
+      panel.border          = element_rect(fill = NA, colour = "black", linewidth = 0.4),
+      plot.caption          = element_text(hjust = 0, size = rel(0.7), lineheight = 1.1),
+      plot.caption.position = "plot"
+    )
+  ggsave(file, p, width = width, height = height, dpi = 300, bg = "white")
+  invisible(p)
+}
+plot_top()
+```
+
+# Table: Negative Binomial Regression with CRVE 
+```{r load in data, same setup as in main}
+at <- as.data.frame(read_parquet("input/weekly_table_for_r.parquet"))
+
+phase_levels <- c("off_cycle", "pre_extended", "pre_2wk", "election_week", "post_2wk", "post_extended")
+at$phase       <- factor(at$phase, levels = phase_levels)
+at$is_partisan <- as.logical(at$is_partisan)
+
+# Rename labels to look nicer, add rules for output table formatting
+phases   <- phase_levels[-1]
+p_labels <- c("Pre-election (extended)", "Pre-election (immediate)", "Election week",
+              "Post-election (immediate)", "Post-election (extended)")
+stopifnot(length(phases) == length(p_labels))
+
+star <- function(p) ifelse(is.na(p), "", c("^{***}", "^{**}", "^{*}", "")[findInterval(p, c(.001, .01, .05)) + 1])
+fmt  <- function(x, p = NA_real_) ifelse(is.na(x), "", sprintf("$%.3f%s$", x, star(p)))
+est  <- function(b, p) ifelse(is.na(b), "", sprintf("$%.3f%s$", b, star(p)))
+sepr <- function(s) ifelse(is.na(s), "", sprintf("$(%.3f)$", s))
+```
+
+```{r fit model}
+fit <- function(dat) fenegbin(count ~ phase + i(phase, is_partisan, ref = "off_cycle") | word,
+                              offset = ~log(total_posts), data = dat)
+m <- fit(at)
+
+int_names  <- paste0("phase::", phases, ":is_partisan")
+main_names <- paste0("phase", phases)
+stopifnot(all(c(int_names, main_names) %in% names(coef(m))))
+obs_int  <- coef(m)[int_names]
+part_est <- coef(m)[main_names] 
+run_int <- function(dat) tryCatch(as.numeric(coef(fit(dat))[int_names]),
+                                  error = function(e) rep(NA_real_, length(phases)))
+word_lab <- unique(at[, c("word", "is_partisan")])
+stopifnot(!anyDuplicated(word_lab$word))
+```
+
+```{r}
+V    <- vcov(m, vcov = ~word)
+b    <- coef(m)
+df_t <- fixest::degrees_freedom(m, type = "t", vcov = ~word)   
+G    <- m$fixef_sizes[["word"]]
+
+main_b  <- b[main_names]
+int_b   <- b[int_names]
+part_b  <- main_b + int_b
+
+main_se <- sqrt(diag(V)[main_names])
+int_se  <- sqrt(diag(V)[int_names])
+part_se <- sqrt(diag(V)[main_names] + diag(V)[int_names] +
+                2 * V[cbind(main_names, int_names)])
+
+pval <- function(est, se) 2 * pt(-abs(est / se), df = df_t)
+```
+
+```{r produce output}
+body_rows_crve <- paste(
+  paste0(
+    p_labels, " & ",
+    est(main_b, pval(main_b, main_se)), " & ",
+    est(part_b, pval(part_b, part_se)), " & ",
+    est(int_b,  pval(int_b,  int_se)),  " \\\\\n",
+    " & ", sepr(main_se), " & ", sepr(part_se), " & ", sepr(int_se), " \\\\"
+  ),
+  collapse = "\n\\addlinespace\n"
+)
+
+fmt_crve <- paste0(
+"\\begin{table}[H]\n",
+"\\centering\n",
+"\\begin{threeparttable}\n",
+"\\caption{Vocabulary response across election-cycle phases comparing partisan and non-partisan lexemes, cluster-robust inference}\n",
+"\\label{tab:phase-partisan-crve}\n",
+"\\begin{tabular}{l c c c}\n",
+"\\toprule\n",
+" & \\multicolumn{2}{c}{Phase effect} & \\\\\n",
+"\\cmidrule(lr){2-3}\n",
+"Phase & Non-partisan & Partisan & Difference \\\\\n",
+"\\midrule\n",
+"%s\n",
+"\\bottomrule\n",
+"\\end{tabular}\n",
+"\\begin{tablenotes}[flushleft]\n",
+"\\footnotesize\n",
+"\\item \\textit{Notes:} Estimates are from the same negative-binomial regression as Table~\\ref{tab:phase-partisan-ri}, ",
+"with word fixed effects and offset $\\log(\\text{total posts})$; $N = %s$ word-weeks. ",
+"Coefficients are on the log scale relative to off-cycle weeks. The Partisan column is the sum of the ",
+"Non-partisan main effect and the Difference (phase $\\times$ partisan interaction); its standard error ",
+"accounts for their covariance. Standard errors clustered by word ($G = %s$) in parentheses; ",
+"$p$-values are from two-sided $t$-tests with $G - 1$ degrees of freedom. ",
+"$^{*}p<.05$; $^{**}p<.01$; $^{***}p<.001$.\n",
+"\\end{tablenotes}\n",
+"\\end{threeparttable}\n",
+"\\end{table}\n"
+)
+
+tex_crve <- sprintf(fmt_crve, body_rows_crve,
+                    format(nobs(m), big.mark = ","),
+                    format(G, big.mark = ","))
+writeLines(tex_crve, "appendix/tab_phase_partisan_crve.tex")
+```
+
+# Test: Leave One Year Out 
+## Run Test
+```{r}
+non_ref <- phase_levels[-1]
+at$cycle <- as.integer(as.character(at$week)) %/% 100L
+cycles <- intersect(sort(unique(at$cycle)), c(2016, 2018, 2020, 2022, 2024))
+theta0 <- m$theta
+ints <- paste0("phase::", phases, ":is_partisan")
+
+fit_est <- function(dat, theta_init = theta0) {
+  mp <- fenegbin(
+    count ~ phase + i(phase, is_partisan, ref = "off_cycle") | word,
+    offset = ~log(total_posts), data = dat,
+    theta.init = theta_init, nthreads = 1, vcov = "iid"
+  )
+  cf <- coef(mp)
+  stopifnot(all(ints %in% names(cf)))
+  setNames(cf[ints], phases)
+}
+
+## randomization inference within a sample, note that number of permutations is set to 1000
+ri_test <- function(dat, B = 1000, seed = 1, cores = 4) {
+  obs <- fit_est(dat)
+  wl  <- unique(dat[, c("word", "is_partisan")])
+  stopifnot(!anyDuplicated(wl$word))
+  set.seed(seed)
+  perms <- replicate(B, sample(wl$is_partisan))
+  idx   <- match(as.character(dat$word), as.character(wl$word))
+  null <- do.call(rbind, parallel::mclapply(seq_len(B), function(b) {
+    d <- dat
+    d$is_partisan <- perms[idx, b]
+    tryCatch(fit_est(d), error = function(e) rep(NA_real_, length(phases)))
+  }, mc.cores = cores))
+
+  ok <- complete.cases(null)
+  if (any(!ok)) warning(sum(!ok), " permutation fits failed and were dropped")
+  null <- null[ok, , drop = FALSE]
+  p <- (1 + colSums(abs(null) >= rep(abs(obs), each = nrow(null)))) / (1 + nrow(null))
+  rbind(est = obs, p = p)
+}
+
+na_out <- matrix(NA_real_, 2, length(phases), dimnames = list(c("est", "p"), phases))
+
+## Function to drop one year
+run_loco <- function(drop_cycle, B = 1000) {
+  d <- droplevels(at[at$cycle != drop_cycle, ])
+  keep <- names(which(tapply(d$count, d$word, sum) > 0))
+  d    <- droplevels(d[d$word %in% keep, ])
+  if (!all(phases %in% levels(as.factor(d$phase)))) {
+    warning("LOCO ", drop_cycle, ": phase level missing, non-estimable")
+    return(na_out)
+  }
+  tryCatch(ri_test(d, B = B, seed = drop_cycle), error = function(e) {
+    warning("LOCO ", drop_cycle, ": ", conditionMessage(e))
+    na_out
+  })
+}
+```
+
+```{r}
+obs_diff <- fit_est(at)
+loco     <- setNames(lapply(cycles, run_loco, B = B), cycles)
+loco_mat <- t(sapply(loco, function(x) x["est", ]))
+loco_p   <- t(sapply(loco, function(x) x["p", ]))
+```
+
+## Table Output
+```{r produce table output}
+make_loco_table <- function(loco_mat, loco_p, obs_diff, phases, B,
+                            phase_labels = phases, alpha = 0.05,
+                            file = "appendix/loyo_robustness.tex", digits = 3,
+                            caption = "Leave-one-year-out robustness of phase $\\times$ partisan contrasts.",
+                            label = "tab:loyo") {
+  stopifnot(ncol(loco_mat) == length(phases), all(dim(loco_p) == dim(loco_mat)),
+            length(obs_diff) == length(phases))
+  fmt  <- function(x) formatC(abs(x), format = "f", digits = digits)
+  num  <- function(x) ifelse(x < 0, paste0("$-$", fmt(x)), fmt(x))
+  sgn  <- function(x) ifelse(x < 0, paste0("$-$", fmt(x)), paste0("+", fmt(x)))
+  fmtp <- function(p) ifelse(p < 0.001, "$<$.001",
+                             sub("^0", "", formatC(p, format = "f", digits = 3)))
+  dev   <- sweep(loco_mat, 2, obs_diff)
+  n_ok  <- sum(rowSums(!is.na(loco_mat)) > 0)
+  n_bad <- nrow(loco_mat) - n_ok
+  body <- vapply(seq_along(phases), function(j) {
+    e <- loco_mat[, j]; d <- dev[, j]; p <- loco_p[, j]; ok <- !is.na(e)
+    if (!any(ok)) {
+      return(paste0(phase_labels[j], " & ", num(obs_diff[j]),
+                    " & --- & --- & --- \\\\"))
+    }
+    k <- which(ok)[which.max(abs(d[ok]))]
+    n_sig <- sum(p[ok] < alpha & sign(e[ok]) == sign(obs_diff[j]))
+    paste0(phase_labels[j], " & ", num(obs_diff[j]),
+           " & [", num(min(e[ok])), ", ", num(max(e[ok])), "]",
+           " & ", rownames(loco_mat)[k], " (", sgn(d[k]), ")",
+           " & ", n_sig, "/", sum(ok), " (", fmtp(max(p[ok])), ") \\\\")
+  }, character(1))
+  note <- paste0(
+    "Full sample is the phase $\\times$ partisan contrast from the main model. ",
+    "Range gives the minimum and maximum estimate across ", n_ok,
+    " refits, each dropping one election cycle. The fourth column names the year ",
+    "whose removal moves the estimate most, with its deviation from the full sample. ",
+    "The last column counts refits in which the contrast keeps its sign and is significant at $p<",
+    sub("^0", "", alpha), "$ by randomization inference (", B,
+    " word-level permutations of partisan labels within each refit; minimum attainable $p$ = ",
+    sub("^0", "", formatC(1 / (B + 1), format = "f", digits = 4)),
+    "), with the largest $p$-value across refits in parentheses.",
+    if (n_bad > 0) paste0(" ", n_bad, " cycle(s) were non-estimable and are excluded.") else ""
+  )
+  lines <- c(
+    "\\begin{table}[htbp]", "\\centering",
+    paste0("\\caption{", caption, "}"),
+    paste0("\\label{", label, "}"),
+    "\\begin{tabular}{lrccc}", "\\toprule",
+    "Phase & Full sample & Range, one year dropped & Most influential year ($\\Delta$) & Sig.\\ refits (max $p$) \\\\",
+    "\\midrule", body, "\\bottomrule", "\\end{tabular}",
+    paste0("\\begin{minipage}{\\linewidth}\\vspace{2pt}\\footnotesize ",
+           note, "\\end{minipage}"),
+    "\\end{table}"
+  )
+  writeLines(lines, file)
+  invisible(file)
+}
+
+make_loco_table(loco_mat, loco_p, obs_diff, phases, B = B)
+```
+## Plot
+```{r}
+plot_loco <- function(loco_mat, obs, phases,
+                      ylab = "Difference",
+                      phase_labels = phases) {
+  loco_df <- as.data.frame(loco_mat) |>
+    tibble::rownames_to_column("dropped") |>
+    tidyr::pivot_longer(-dropped, names_to = "phase", values_to = "estimate") |>
+    dplyr::mutate(phase = factor(phase, levels = phases, labels = phase_labels))
+
+  pooled_df <- data.frame(phase = factor(phases, levels = phases, labels = phase_labels),
+                          estimate = obs)
+
+  ggplot2::ggplot(loco_df, ggplot2::aes(x = phase, y = estimate)) +
+    ggplot2::geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+    ggplot2::geom_point(ggplot2::aes(shape = dropped),
+                        position = ggplot2::position_dodge(0.5),
+                        size = 2.5, colour = "grey40") +
+    ggplot2::geom_point(data = pooled_df, size = 3.5, colour = "black") +
+    ggplot2::labs(x = NULL, y = ylab, shape = "Year dropped") +
+    ggplot2::theme_minimal(base_size = 20) +
+    ggplot2::theme(
+      axis.line          = ggplot2::element_line(colour = "black", linewidth = 0.6),
+      axis.ticks         = ggplot2::element_line(colour = "black", linewidth = 0.6),
+      axis.ticks.length  = ggplot2::unit(5, "pt"),
+      axis.text          = ggplot2::element_text(size = 18, colour = "black"),
+      axis.title.y       = ggplot2::element_text(size = 18, margin = ggplot2::margin(r = 10)),
+      legend.title       = ggplot2::element_text(size = 18),
+      legend.text        = ggplot2::element_text(size = 17),
+      panel.grid.minor   = ggplot2::element_blank(),
+      panel.grid.major.x = ggplot2::element_blank()
+    )
+}
+p_diff <- plot_loco(loco_mat, obs_diff, phases,
+                    phase_labels = c("Pre(Ext)", "Pre(Imm)",
+                                     "Election", "Post(Imm)",
+                                     "Post(Ext)"))
+ggsave("appendix/loyo.png", p_diff, width = 11, height = 5, dpi = 300)
+```
+
+# Test: Leave One Word Out 
+## Table 
+
+```{r}
+fit_int <- function(dat) {
+  mp <- fenegbin(
+    count ~ phase + i(phase, is_partisan, ref = "off_cycle") | word,
+    offset = ~log(total_posts), data = dat,
+    theta.init = m$theta, nthreads = 1, notes = FALSE
+  )
+  as.numeric(coef(mp)[int_names])
+}
+
+lowo_mat <- matrix(NA_real_, nrow = length(p_words), ncol = length(phases),
+                   dimnames = list(p_words, phases))
+
+for (i in seq_along(p_words)) {
+  d <- at[as.character(at$word) != p_words[i], ]
+  d$word <- droplevels(as.factor(d$word))
+  lowo_mat[i, ] <- tryCatch(
+    fit_int(d),
+    error = function(e) {
+      warning("LOWO ", p_words[i], ": ", conditionMessage(e))
+      rep(NA_real_, length(phases))
+    }
+  )
+  if (i %% 10 == 0) message(i, " / ", length(p_words))
+}
+
+dev <- sweep(lowo_mat, 2, obs_int)
+lowo_summary <- data.frame(
+  phase       = phases,
+  full        = round(obs_int, 3),
+  min         = round(apply(lowo_mat, 2, min, na.rm = TRUE), 3),
+  max         = round(apply(lowo_mat, 2, max, na.rm = TRUE), 3),
+  max_abs_dev = round(apply(abs(dev), 2, max, na.rm = TRUE), 3),
+  most_infl   = rownames(lowo_mat)[apply(abs(dev), 2, which.max)],
+  row.names   = NULL
+)
+pc <- tapply(at$count[at$is_partisan %in% TRUE],
+             as.character(at$word[at$is_partisan %in% TRUE]), sum)
+top_word <- names(which.max(pc)) # To show which word had the most impact in the output
+round(rbind(full = obs_int, dropped = lowo_mat[top_word, ],
+            delta = dev[top_word, ]), 3)
+```
+
+
+```{r}
+tex_esc <- function(x) gsub("([&%$#_{}])", "\\\\\\1", x)   # words can contain LaTeX specials
+fmt     <- function(x) formatC(x, format = "f", digits = 3)
+
+rows <- with(lowo_summary, sprintf(
+  "%s & %s & %s & %s & %s & \\textit{%s} \\\\",
+  phase_labels, fmt(full), fmt(min), fmt(max), fmt(max_abs_dev), tex_esc(most_infl)
+))
+
+tex <- c(
+  "\\begin{table}[htbp]",
+  "\\centering",
+  "\\caption{Leave-one-word-out robustness of phase $\\times$ partisan estimates}",
+  "\\label{tab:lowo}",
+  "\\begin{tabular}{lrrrrl}",
+  "\\toprule",
+  "Phase & Full & Min & Max & Max $|\\Delta|$ & Most influential \\\\",
+  "\\midrule",
+  rows,
+  "\\bottomrule",
+  "\\end{tabular}",
+  "\\par\\smallskip",
+  sprintf(paste0(
+    "\\parbox{\\linewidth}{\\footnotesize\\textit{Note:} Full is the estimate from the full sample. ",
+    "Min and Max give the range across %d refits, each dropping one word. ",
+    "Max $|\\Delta|$ is the largest absolute deviation from the full-sample estimate.}"),
+    sum(ok)),
+  "\\end{table}"
+)
+writeLines(tex, "appendix/lowo_robustness.tex")
+```
+
+## Plot 
+```{r}
+phase_labels <- c("Pre (Ext)", "Pre (Imm)", "Election week",
+                  "Post (Imm)", "Post (Ext)")
+
+lowo_df <- as.data.frame(lowo_mat) |>
+  tibble::rownames_to_column("dropped") |>
+  tidyr::pivot_longer(-dropped, names_to = "phase", values_to = "estimate") |>
+  dplyr::mutate(
+    phase = factor(phase, levels = phases, labels = phase_labels),
+    type  = ifelse(dropped == top_word,
+                   paste0("\u201c", top_word, "\u201d dropped"),
+                   "Other word dropped")
+  )
+pooled_df <- data.frame(
+  phase    = factor(phases, levels = phases, labels = phase_labels),
+  estimate = as.numeric(obs_int)
+)
+p_lowo <- ggplot2::ggplot(lowo_df, ggplot2::aes(x = phase, y = estimate)) +
+  ggplot2::geom_hline(yintercept = 0, linetype = "dashed", colour = "grey60") +
+  ggplot2::geom_point(
+    data = subset(lowo_df, type == "Other word dropped"),
+    ggplot2::aes(colour = type, shape = type),
+    position = ggplot2::position_jitter(width = 0.15, height = 0, seed = 1),
+    size = 1.8, alpha = 0.6
+  ) +
+  ggplot2::geom_point(
+    data = subset(lowo_df, type != "Other word dropped"),
+    ggplot2::aes(colour = type, shape = type),
+    size = 3.5
+  ) +
+  ggplot2::geom_point(data = pooled_df, size = 3.5, colour = "black") +
+  ggplot2::scale_colour_manual(values = c("grey55", "#B2182B"),
+                               breaks = c("Other word dropped",
+                                          paste0("\u201c", top_word, "\u201d dropped"))) +
+  ggplot2::scale_shape_manual(values = c(16, 17),
+                              breaks = c("Other word dropped",
+                                         paste0("\u201c", top_word, "\u201d dropped"))) +
+  ggplot2::labs(x = NULL, y = "Difference", colour = NULL, shape = NULL) +
+  ggplot2::theme_minimal(base_size = 20) +
+  ggplot2::theme(
+    axis.line          = ggplot2::element_line(colour = "black", linewidth = 0.6),
+    axis.ticks         = ggplot2::element_line(colour = "black", linewidth = 0.6),
+    axis.ticks.length  = ggplot2::unit(5, "pt"),
+    axis.text          = ggplot2::element_text(size = 18, colour = "black"),
+    axis.title.y       = ggplot2::element_text(size = 18, margin = ggplot2::margin(r = 10)),
+    legend.text        = ggplot2::element_text(size = 17),
+    legend.position    = "bottom",
+    panel.grid.minor   = ggplot2::element_blank(),
+    panel.grid.major.x = ggplot2::element_blank()
+  )
+ggsave("appendix/lowo.png", p_lowo, width = 11, height = 5.5, dpi = 300)
+```
+
+# Test: Negative Binomial Regression, effect of election week timing on negative affect versus non-negative affect lexemes
+```{r load in data, resort splits}
+phase_levels <- c("off_cycle", "pre_extended", "pre_2wk",
+                  "election_week", "post_2wk", "post_extended")
+at$phase       <- factor(at$phase, levels = phase_levels)
+at$is_neg <- labels$affect[match(at$word, labels$rep)] %in% "Negative"
+at$is_neg <- as.integer(at$is_neg)  
+```
+
+```{r}
+phases <- setdiff(levels(factor(at$phase)), "off_cycle")
+stat_vec <- function(mod) {
+  cf   <- coef(mod)
+  main <- paste0("phase", phases)
+  int  <- paste0("phase::", phases, ":is_neg")
+  stopifnot(all(main %in% names(cf)), all(int %in% names(cf)))
+  c(setNames(unname(cf[main]),            paste0("nonneg_", phases)),
+    setNames(unname(cf[main] + cf[int]),  paste0("neg_",    phases)),
+    setNames(unname(cf[int]),             paste0("diff_",   phases)))
+}
+
+fit <- function(dat) {
+  fenegbin(count ~ phase + i(phase, is_neg, ref = "off_cycle") | word,
+           offset = ~log(total_posts), data = dat)
+}
+
+m   <- fit(at)
+obs <- stat_vec(m)
+word_lab <- unique(at[, c("word", "is_neg")])
+stopifnot(!anyDuplicated(word_lab$word))
+```
+
+```{r}
+set.seed(67) #Please note the seed set here. Randomization inference is used for this analysis (not needed for CRVE)
+B <- 2000
+perm_mat <- matrix(NA_real_, nrow = B, ncol = length(obs),
+                   dimnames = list(NULL, names(obs)))
+
+for (b in seq_len(B)) {
+  wl <- word_lab
+  wl$is_neg <- sample(wl$is_neg)
+  atb <- at
+  atb$is_neg <- wl$is_neg[match(atb$word, wl$word)]
+  perm_mat[b, ] <- tryCatch(stat_vec(fit(atb)),
+                            error = function(e) rep(NA_real_, length(obs)))
+}
+
+ri_p <- sapply(names(obs), function(nm) {
+  null_nm <- perm_mat[!is.na(perm_mat[, nm]), nm]
+  (1 + sum(abs(null_nm) >= abs(obs[nm]))) / (1 + length(null_nm))
+})
+stars <- function(p) ifelse(p < .001, "***", ifelse(p < .01, "**", ifelse(p < .05, "*", "")))
+fmt_ri <- function(est, p) paste0(sprintf("%.3f", est), stars(p))
+tab <- data.frame(
+  Phase          = phases,
+  `Non-negative` = fmt_ri(obs[paste0("nonneg_", phases)], ri_p[paste0("nonneg_", phases)]),
+  Negative       = fmt_ri(obs[paste0("neg_",    phases)], ri_p[paste0("neg_",    phases)]),
+  Difference     = fmt_ri(obs[paste0("diff_",   phases)], ri_p[paste0("diff_",   phases)]),
+  check.names = FALSE, row.names = NULL
+)
+```
+
+```{r table output}
+stars_tex <- function(p) ifelse(p < .001, "$^{***}$",
+                        ifelse(p < .01,  "$^{**}$",
+                        ifelse(p < .05,  "$^{*}$", "")))
+fmt_tex <- function(est, p) paste0("$", sprintf("%.3f", est), "$", stars_tex(p))
+phase_lab <- c(
+  pre_ext   = "Pre-election (extended)",
+  pre_imm   = "Pre-election (immediate)",
+  elec_week = "Election week",
+  post_imm  = "Post-election (immediate)",
+  post_ext  = "Post-election (extended)"
+)
+
+body <- paste0(
+  ifelse(is.na(phase_lab[phases]), phases, phase_lab[phases]), " & ",
+  fmt_tex(obs[paste0("nonneg_", phases)], ri_p[paste0("nonneg_", phases)]), " & ",
+  fmt_tex(obs[paste0("neg_",    phases)], ri_p[paste0("neg_",    phases)]), " & ",
+  fmt_tex(obs[paste0("diff_",   phases)], ri_p[paste0("diff_",   phases)]), " \\\\"
+)
+body <- paste(body, collapse = "\n\\addlinespace\n")
+n_ww <- nrow(at)
+
+tex <- sprintf('\\begin{table}[H]
+\\centering
+\\begin{threeparttable}
+\\caption{Vocabulary response across election-cycle phases comparing negative-affect and non-negative-affect lexemes}
+\\label{tab:negaffect-rand-inf}
+\\begin{tabular}{l c c c}
+\\toprule
+ & \\multicolumn{2}{c}{Phase effect} & \\\\
+\\cmidrule(lr){2-3}
+Phase & No negative affect & Negative affect & Difference \\\\
+\\midrule
+%s
+\\bottomrule
+\\end{tabular}
+\\begin{tablenotes}[flushleft]
+\\footnotesize
+\\item \\textit{Notes:} All estimates are from a single negative-binomial regression of weekly word counts with word fixed effects and offset $\\log(\\text{total posts})$; $N = \\text{%d}$ word-weeks. Coefficients are on the log scale relative to off-cycle weeks. The No negative affect column reports election-phase main effects; the Difference column reports the phase $\\times$ negative-affect interaction; the Negative affect column is their sum. Significance is based on permutation p-values from randomization inference over negative-affect label assignments, holding each word\'s label fixed across weeks. $^{*}p<.05$; $^{**}p<.01$; $^{***}p<.001$.
+\\end{tablenotes}
+\\end{threeparttable}
+\\end{table}', body, n_ww)
+
+writeLines(tex, "appendix/tab_negaffect_rand_inf.tex")
+```
+
+
